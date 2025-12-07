@@ -388,8 +388,12 @@ void start_server(int server_socket, char *root_dir, const char *log_file,
         return;
     }
 
+    // removing this part this week and change it to a better version usnig epoll and epoll event manipulation
+    // epoll(7) etc ....
+   
     while (server_ctx->running)
     {
+	//this part is blocking the C10K phase
         int cfd = accept(server_socket, NULL, NULL);
         if (cfd == -1)
         {
