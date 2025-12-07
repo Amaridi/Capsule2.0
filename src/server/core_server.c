@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200112L
+#define _POSIX_C_SOURCE 200809L
 
 #include <err.h>
 #include <errno.h>
@@ -22,6 +22,7 @@
 #include "../logger/logger.h"
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <sys/epoll.h>
 
 struct server_context
 {
@@ -37,6 +38,7 @@ void stop_exe(void)
         server_ctx->running = 0;
 }
 
+
 static int set_non_blocking(int fd)
 {
     int flags = fcntl(fd, F_GETFL, 0);
@@ -48,6 +50,7 @@ static int set_non_blocking(int fd)
 
     return 0;
 }
+
 
 
 // get the client ip address
@@ -156,24 +159,6 @@ static char *build_file_path(const char *root_dir, const char *target)
     return path;
 }
 
-static ssize_t safe_send(int fd, const void *buf, size_t len)
-{
-    size_t total_sent = 0;
-    while (total_sent < len)
-    {
-        ssize_t sent = send(fd, (const char *)buf + total_sent, len - total_sent, 0);
-        if (sent < 0)
-        {
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                continue; // Retry for non-blocking sockets
-            return -1; // Error
-        }
-        if (sent == 0)
-            return total_sent; // Connection closed
-        total_sent += sent;
-    }
-    return (ssize_t)total_sent;
-}
 
 static void communicate(int client_fd, const char *root_dir,
                        const char *log_file, int log, const char *server_name)
