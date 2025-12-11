@@ -101,10 +101,17 @@ static char *char_case(char *str, const char *optarg)
 static struct config *is_correct(struct config *res)
 {
     // ERROR cases
-
-    if (res->pid_file == NULL || res->servers->port == NULL
+    // pid_file is only required if daemon mode is used
+    if (res->servers->port == NULL
         || res->servers->ip == NULL || res->servers->root_dir == NULL
         || res->servers->server_name == NULL)
+    {
+        config_destroy(res);
+        return NULL;
+    }
+    
+    // pid_file required only for daemon mode
+    if (res->daemon != NO_OPTION && res->pid_file == NULL)
     {
         config_destroy(res);
         return NULL;

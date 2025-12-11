@@ -10,6 +10,7 @@ struct request
     // headers
     // char *content-length
     char *host;
+    char *connection;  // Connection header (keep-alive or close)
     // body
     //  char *body
 };

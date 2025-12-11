@@ -54,8 +54,7 @@ int main(int argc, char *argv[])
     }
 
     struct sigaction siga;
-    siga.sa_handler =
-        signal_handler; // we link our handler function to the struct
+    siga.sa_handler = signal_handler;
     if (sigaction(SIGINT, &siga, NULL) == -1)
         return 1;
 

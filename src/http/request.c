@@ -37,6 +37,7 @@ struct request *init_request(void)
     req->version = NULL;
     // HTTP headers
     req->host = NULL;
+    req->connection = NULL;
 
     return req;
 }
@@ -51,6 +52,8 @@ void free_request(struct request *req)
         free(req->version);
     if (req->host != NULL)
         free(req->host);
+    if (req->connection != NULL)
+        free(req->connection);
 
     free(req);
 }
@@ -143,6 +146,10 @@ struct request *build_request(char *message)
         if (strcase(name, "HOST") == 0)
         {
             req->host = strdup(value);
+        }
+        else if (strcase(name, "CONNECTION") == 0)
+        {
+            req->connection = strdup(value);
         }
     }
 
