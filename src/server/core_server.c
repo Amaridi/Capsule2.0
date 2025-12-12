@@ -178,19 +178,25 @@ static char *build_file_path(const char *root_dir, const char *target) {
 
 // Check if we should keep connection alive
 // HTTP/1.1 defaults to keep-alive unless client explicitly requests close
+// HTTP/1.0 defaults to close unless client explicitly requests keep-alive
 static int wants_keep_alive(struct connection *conn) {
   if (!conn || !conn->req)
-    return 1;  // Default to keep-alive for HTTP/1.1
+    return 0;  // Default to close if no request info
   
-  // If no Connection header, default to keep-alive for HTTP/1.1
-  if (!conn->req->connection)
-    return 1;
+  // Determine HTTP version
+  int is_http11 = (strcmp(conn->req->version, "HTTP/1.1") == 0);
+  
+  // If no Connection header
+  if (!conn->req->connection) {
+    // HTTP/1.1 defaults to keep-alive, HTTP/1.0 defaults to close
+    return is_http11 ? 1 : 0;
+  }
   
   // Check Connection header (case insensitive)
   char *conn_header = conn->req->connection;
   char *lower = strdup(conn_header);
   if (!lower)
-    return 1;  // Default to keep-alive on error
+    return is_http11 ? 1 : 0;  // Default based on version on error
   
   // Convert to lowercase
   for (size_t i = 0; lower[i]; i++) {
@@ -198,10 +204,22 @@ static int wants_keep_alive(struct connection *conn) {
       lower[i] = lower[i] - 'A' + 'a';
   }
   
-  // If client explicitly requests "close", respect it
-  int result = (strstr(lower, "close") == NULL);
+  // Check for explicit "close" or "keep-alive"
+  int has_close = (strstr(lower, "close") != NULL);
+  int has_keepalive = (strstr(lower, "keep-alive") != NULL);
+  
   free(lower);
-  return result;
+  
+  // If client explicitly requests "close", always close
+  if (has_close)
+    return 0;
+  
+  // If client explicitly requests "keep-alive", always keep alive
+  if (has_keepalive)
+    return 1;
+  
+  // No explicit request: HTTP/1.1 defaults to keep-alive, HTTP/1.0 defaults to close
+  return is_http11 ? 1 : 0;
 }
 
 // Prepare response data in connection using build_response from http/response.c
@@ -242,31 +260,119 @@ static int prepare_response_data(struct connection *conn, int status, const char
   return 0;
 }
 
+// Try to send data immediately, return 1 if all sent, 0 if need to wait for EPOLLOUT
+static int try_send_immediately(struct connection *conn) {
+  if (!conn || !conn->output)
+    return 0;
+
+  // With EPOLLET (edge-triggered), we must write until EAGAIN to drain the socket
+  // Otherwise we won't get another EPOLLOUT event until socket becomes writable again
+  while (conn->output_sent < conn->output_len) {
+    size_t remaining = conn->output_len - conn->output_sent;
+    ssize_t sent = send(conn->fd, conn->output + conn->output_sent, remaining, 0);
+
+    if (sent < 0) {
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        // Socket not ready, need to wait for EPOLLOUT
+        return 0;
+      }
+      // Error
+      return -1;
+    }
+
+    conn->output_sent += sent;
+  }
+
+  // All data sent
+  return 1;
+}
+
 // Handle write connection - sends response using non-blocking send with epoll
 static void handle_write_connection(struct connection *conn, int epollfd) {
   if (!conn || conn->state != WRITE_STATE || !conn->output)
     return;
 
-  // Send remaining data (non-blocking)
-  size_t remaining = conn->output_len - conn->output_sent;
-  ssize_t sent = send(conn->fd, conn->output + conn->output_sent, remaining, 0);
-
-  if (sent < 0) {
-    if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      // Socket not ready, will retry on next EPOLLOUT event
-      return;
-    }
+  int result = try_send_immediately(conn);
+  
+  if (result == -1) {
     // Error, close connection
     epoll_ctl(epollfd, EPOLL_CTL_DEL, conn->fd, NULL);
     free_connection(conn);
     return;
   }
+  
+  if (result == 0) {
+    // Not all data sent, need to wait for EPOLLOUT
+    return;
+  }
 
-  conn->output_sent += sent;
+  // All data sent - clean up and handle keep-alive
+  // Log the response
+  char *date_str = get_date();
+  if (date_str && conn->req && conn->client_ip) {
+    log_message_response(conn->client_ip, date_str, conn->req,
+                        conn->response_status, conn->server_name,
+                        conn->log_file, conn->log);
+    free(date_str);
+  }
 
-  // Check if all data sent
-  if (conn->output_sent >= conn->output_len) {
-    // Log the response
+  // Check if we should keep the connection alive
+  int keep_alive = wants_keep_alive(conn);
+  
+  // Free response data
+  if (conn->output) {
+    free(conn->output);
+    conn->output = NULL;
+  }
+  conn->output_len = 0;
+  conn->output_sent = 0;
+
+  // Free request (we'll parse a new one on next read)
+  if (conn->req) {
+    free_request(conn->req);
+    conn->req = NULL;
+  }
+
+  // Free request buffer (we'll create a new one on next read)
+  if (conn->request_buf) {
+    buffer_destroy(conn->request_buf);
+    conn->request_buf = NULL;
+  }
+
+  if (keep_alive) {
+    // Keep connection alive - reset state and listen for next request
+    conn->state = READ_STATE;
+    struct epoll_event event;
+    event.events = EPOLLIN | EPOLLET;
+    event.data.ptr = conn;
+    epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+  } else {
+    // Close connection
+    epoll_ctl(epollfd, EPOLL_CTL_DEL, conn->fd, NULL);
+    free_connection(conn);
+  }
+}
+
+// Switch to write state and try to send immediately
+// Only wait for EPOLLOUT if send returns EAGAIN
+static void switch_to_write_and_send(struct connection *conn, int epollfd) {
+  if (!conn)
+    return;
+  
+  conn->state = WRITE_STATE;
+  
+  // Try to send immediately
+  int result = try_send_immediately(conn);
+  
+  if (result == -1) {
+    // Error, close connection
+    epoll_ctl(epollfd, EPOLL_CTL_DEL, conn->fd, NULL);
+    free_connection(conn);
+    return;
+  }
+  
+  if (result == 1) {
+    // All data sent immediately - clean up
     char *date_str = get_date();
     if (date_str && conn->req && conn->client_ip) {
       log_message_response(conn->client_ip, date_str, conn->req,
@@ -274,43 +380,44 @@ static void handle_write_connection(struct connection *conn, int epollfd) {
                           conn->log_file, conn->log);
       free(date_str);
     }
-
-    // Check if we should keep the connection alive
+    
     int keep_alive = wants_keep_alive(conn);
     
-    // Free response data
     if (conn->output) {
       free(conn->output);
       conn->output = NULL;
     }
     conn->output_len = 0;
     conn->output_sent = 0;
-
-    // Free request (we'll parse a new one on next read)
+    
     if (conn->req) {
       free_request(conn->req);
       conn->req = NULL;
     }
-
-    // Free request buffer (we'll create a new one on next read)
+    
     if (conn->request_buf) {
       buffer_destroy(conn->request_buf);
       conn->request_buf = NULL;
     }
-
+    
     if (keep_alive) {
-      // Keep connection alive - reset state and listen for next request
       conn->state = READ_STATE;
       struct epoll_event event;
       event.events = EPOLLIN | EPOLLET;
       event.data.ptr = conn;
       epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
     } else {
-      // Close connection
       epoll_ctl(epollfd, EPOLL_CTL_DEL, conn->fd, NULL);
       free_connection(conn);
     }
+    return;
   }
+  
+  // Need to wait for EPOLLOUT
+  struct epoll_event event;
+  event.events = EPOLLOUT | EPOLLET;
+  event.data.ptr = conn;
+  epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
 }
 
 static void handle_read_connection(struct connection *conn, int epollfd) {
@@ -329,27 +436,40 @@ static void handle_read_connection(struct connection *conn, int epollfd) {
     conn->request_buf = buffer_create();
     if (!conn->request_buf) {
       if (prepare_response_data(conn, 500, "Internal Server Error", NULL, 0, NULL) == 0) {
-        conn->state = WRITE_STATE;
-        struct epoll_event event;
-        event.events = EPOLLOUT | EPOLLET;
-        event.data.ptr = conn;
-        epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+        switch_to_write_and_send(conn, epollfd);
       }
       return;
     }
   }
 
-  // Read request data
-  ssize_t bytes_read = buffer_read_from_socket(conn->request_buf, conn->fd);
-  
-  if (bytes_read < 0) {
-    // Error reading, close connection
-    return;
-  }
-  
-  if (bytes_read == 0) {
-    // Connection closed by client
-    return;
+  // With EPOLLET (edge-triggered), we must read until EAGAIN to drain the socket
+  // Otherwise we won't get another EPOLLIN event until new data arrives
+  ssize_t total_bytes_read = 0;
+  while (1) {
+    ssize_t bytes_read = buffer_read_from_socket(conn->request_buf, conn->fd);
+    
+    if (bytes_read < 0) {
+      // Error reading, close connection
+      epoll_ctl(epollfd, EPOLL_CTL_DEL, conn->fd, NULL);
+      free_connection(conn);
+      return;
+    }
+    
+    if (bytes_read == 0) {
+      // EAGAIN (no more data available) or connection closed
+      // With EPOLLET, if we got EPOLLIN event, there should be data
+      // If we read 0 bytes, it means connection was closed
+      if (total_bytes_read == 0) {
+        // Connection closed before reading anything
+        epoll_ctl(epollfd, EPOLL_CTL_DEL, conn->fd, NULL);
+        free_connection(conn);
+        return;
+      }
+      // We've read all available data (EAGAIN), break and process what we have
+      break;
+    }
+    
+    total_bytes_read += bytes_read;
   }
 
   size_t buf_size = buffer_get_size(conn->request_buf);
@@ -364,11 +484,7 @@ static void handle_read_connection(struct connection *conn, int epollfd) {
   // Limit request size to prevent DoS
   if (buf_size >= 8192) {
     if (prepare_response_data(conn, 413, "Request Entity Too Large", NULL, 0, NULL) == 0) {
-      conn->state = WRITE_STATE;
-      struct epoll_event event;
-      event.events = EPOLLOUT | EPOLLET;
-      event.data.ptr = conn;
-      epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+      switch_to_write_and_send(conn, epollfd);
     }
     return;
   }
@@ -377,11 +493,7 @@ static void handle_read_connection(struct connection *conn, int epollfd) {
   char *request_str = malloc(buf_size + 1);
   if (!request_str) {
     if (prepare_response_data(conn, 500, "Internal Server Error", NULL, 0, NULL) == 0) {
-      conn->state = WRITE_STATE;
-      struct epoll_event event;
-      event.events = EPOLLOUT | EPOLLET;
-      event.data.ptr = conn;
-      epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+      switch_to_write_and_send(conn, epollfd);
     }
     return;
   }
@@ -393,11 +505,7 @@ static void handle_read_connection(struct connection *conn, int epollfd) {
 
   if (conn->req == NULL) {
     if (prepare_response_data(conn, 400, "Bad Request", NULL, 0, NULL) == 0) {
-      conn->state = WRITE_STATE;
-      struct epoll_event event;
-      event.events = EPOLLOUT | EPOLLET;
-      event.data.ptr = conn;
-      epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+      switch_to_write_and_send(conn, epollfd);
     }
     return;
   }
@@ -412,33 +520,22 @@ static void handle_read_connection(struct connection *conn, int epollfd) {
 
   if (strstr(conn->req->version, "HTTP") == NULL) {
     if (prepare_response_data(conn, 400, "Bad Request", NULL, 0, NULL) == 0) {
-      conn->state = WRITE_STATE;
-      struct epoll_event event;
-      event.events = EPOLLOUT | EPOLLET;
-      event.data.ptr = conn;
-      epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+      switch_to_write_and_send(conn, epollfd);
     }
     return;
   }
 
   if ((strcmp(conn->req->method, "GET") != 0) && (strcmp(conn->req->method, "HEAD") != 0)) {
     if (prepare_response_data(conn, 405, "Method Not Allowed", NULL, 0, NULL) == 0) {
-      conn->state = WRITE_STATE;
-      struct epoll_event event;
-      event.events = EPOLLOUT | EPOLLET;
-      event.data.ptr = conn;
-      epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+      switch_to_write_and_send(conn, epollfd);
     }
     return;
   }
 
-  if (strcmp(conn->req->version, "HTTP/1.1") != 0) {
+  // Accept both HTTP/1.0 and HTTP/1.1
+  if (strcmp(conn->req->version, "HTTP/1.1") != 0 && strcmp(conn->req->version, "HTTP/1.0") != 0) {
     if (prepare_response_data(conn, 505, "HTTP Version Not Supported", NULL, 0, NULL) == 0) {
-      conn->state = WRITE_STATE;
-      struct epoll_event event;
-      event.events = EPOLLOUT | EPOLLET;
-      event.data.ptr = conn;
-      epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+      switch_to_write_and_send(conn, epollfd);
     }
     return;
   }
@@ -447,86 +544,69 @@ static void handle_read_connection(struct connection *conn, int epollfd) {
   char *file_path = build_file_path(conn->root_dir, conn->req->target);
   if (!file_path) {
     if (prepare_response_data(conn, 500, "Internal Server Error", NULL, 0, NULL) == 0) {
-      conn->state = WRITE_STATE;
-      struct epoll_event event;
-      event.events = EPOLLOUT | EPOLLET;
-      event.data.ptr = conn;
-      epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+      switch_to_write_and_send(conn, epollfd);
     }
     return;
   }
 
+  // Stat the file once (read_file will stat again, but we need to check if it's a directory)
   struct stat st;
-  if (stat(file_path, &st) == 0) {
-    if (S_ISDIR(st.st_mode)) {
-      free(file_path);
-      // Build path to index.html
-      size_t path_len = strlen(conn->root_dir) + strlen(conn->req->target) + 14;
-      file_path = malloc(path_len);
-      if (!file_path) {
-        if (prepare_response_data(conn, 500, "Internal Server Error", NULL, 0, NULL) == 0) {
-          conn->state = WRITE_STATE;
-          struct epoll_event event;
-          event.events = EPOLLOUT | EPOLLET;
-          event.data.ptr = conn;
-          epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
-        }
-        return;
-      }
-      snprintf(file_path, path_len, "%s%s/index.html", conn->root_dir, conn->req->target);
-    }
-  }
-
-  int fd_test = open(file_path, O_RDONLY);
-  if (fd_test == -1) {
+  if (stat(file_path, &st) == -1) {
     free(file_path);
     if (errno == EACCES) {
       if (prepare_response_data(conn, 403, "Forbidden", NULL, 0, NULL) == 0) {
-        conn->state = WRITE_STATE;
-        struct epoll_event event;
-        event.events = EPOLLOUT | EPOLLET;
-        event.data.ptr = conn;
-        epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+        switch_to_write_and_send(conn, epollfd);
       }
     } else {
       if (prepare_response_data(conn, 404, "Not Found", NULL, 0, NULL) == 0) {
-        conn->state = WRITE_STATE;
-        struct epoll_event event;
-        event.events = EPOLLOUT | EPOLLET;
-        event.data.ptr = conn;
-        epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+        switch_to_write_and_send(conn, epollfd);
       }
     }
     return;
   }
 
-  close(fd_test);
+  // Check if it's a directory
+  if (S_ISDIR(st.st_mode)) {
+    free(file_path);
+    // Build path to index.html
+    size_t path_len = strlen(conn->root_dir) + strlen(conn->req->target) + 14;
+    file_path = malloc(path_len);
+    if (!file_path) {
+      if (prepare_response_data(conn, 500, "Internal Server Error", NULL, 0, NULL) == 0) {
+        switch_to_write_and_send(conn, epollfd);
+      }
+      return;
+    }
+    snprintf(file_path, path_len, "%s%s/index.html", conn->root_dir, conn->req->target);
+    
+    // Re-stat the new path
+    if (stat(file_path, &st) == -1) {
+      free(file_path);
+      if (prepare_response_data(conn, 404, "Not Found", NULL, 0, NULL) == 0) {
+        switch_to_write_and_send(conn, epollfd);
+      }
+      return;
+    }
+  }
 
-  // Get MIME type for Content-Type header
+  // Get MIME type for Content-Type header (before reading file)
   const char *mime_type = get_mime_type(file_path);
 
+  // Read file (read_file will do open/read/close internally)
   size_t body_len;
   char *body = read_file(file_path, &body_len);
   free(file_path);
 
   if (!body) {
     if (prepare_response_data(conn, 500, "Internal Server Error", NULL, 0, NULL) == 0) {
-      conn->state = WRITE_STATE;
-      struct epoll_event event;
-      event.events = EPOLLOUT | EPOLLET;
-      event.data.ptr = conn;
-      epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+      switch_to_write_and_send(conn, epollfd);
     }
     return;
   }
 
   // Prepare response with proper Content-Type
   if (prepare_response_data(conn, 200, "OK", body, body_len, mime_type) == 0) {
-    conn->state = WRITE_STATE;
-    struct epoll_event event;
-    event.events = EPOLLOUT | EPOLLET;
-    event.data.ptr = conn;
-    epoll_ctl(epollfd, EPOLL_CTL_MOD, conn->fd, &event);
+    switch_to_write_and_send(conn, epollfd);
   }
 
   free(body);

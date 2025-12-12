@@ -77,6 +77,11 @@ void fill_request_line(char *first_line, struct request *req)
         }
         else if (cmp == 2)
         {
+	   size_t len = strlen(token);
+       	   if (len > 0 && (token[len - 1] == '\r' || token[len - 1] == '\n' || token[len - 1] == ' '))
+       	   {
+        	    token[len - 1] = '\0';
+     	   }	
             req->version = strdup(token);
         }
         cmp++;
